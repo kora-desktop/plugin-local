@@ -30,6 +30,9 @@ use crate::{
 /// Starts the names of the folders a move works in, beside the game's own.
 const MOVE_PREFIX: &str = ".playtron-move-";
 
+/// Ends the name of a folder that was at the destination and stays, so that the person finds it.
+const KEPT_SUFFIX: &str = " (before the move)";
+
 /// A folder beside `game` that only a move uses.
 fn beside(game: &Path, what: &str) -> PathBuf {
     let name = game.file_name().unwrap_or_default().to_string_lossy();
@@ -73,12 +76,9 @@ pub fn copy_folder_with_progress(
 ) -> Pin<Box<impl Stream<Item = U8Result>>> {
     log::info!("Copying folder from: {from:?} to: {to:?}");
     let staging = beside(to, "new");
-    let (from, to) = (from.to_owned(), to.to_owned());
+    let from = from.to_owned();
 
     Box::pin(stream! {
-        if let Err(err) = handle_leftovers(&to).await {
-            log::error!("Could not look at what earlier moves left of {to:?}: {err}");
-        }
         let mut copying = Box::pin(copy_into(from, staging.clone(), cancellation));
         while let Some(progress) = copying.next().await {
             if progress.is_err() {
@@ -90,8 +90,15 @@ pub fn copy_folder_with_progress(
 }
 
 /// If a crash came between the two renames of `put_in_place`, what was there before gets its name
-/// back. Logs what else earlier moves left beside `game`.
-async fn handle_leftovers(game: &Path) -> IoResult<()> {
+/// back. Logs what else earlier moves left beside `game`. For before `check_destination`, while no
+/// other move goes there.
+pub async fn handle_leftovers(game: &Path) {
+    if let Err(err) = try_handle_leftovers(game).await {
+        log::error!("Could not look at what earlier moves left of {game:?}: {err}");
+    }
+}
+
+async fn try_handle_leftovers(game: &Path) -> IoResult<()> {
     let name = game.file_name().unwrap_or_default().to_string_lossy();
     let Ok(mut entries) = fs::read_dir(game.with_file_name("")).await else {
         return Ok(());
@@ -133,7 +140,10 @@ fn copy_into(
         if fs::symlink_metadata(&staging).await.is_ok() {
             fs::remove_dir_all(&staging).await?;
         }
-        fs::create_dir_all(&staging).await?;
+        if let Err(err) = fs::create_dir_all(&staging).await {
+            check_space(&err.to_string())?;
+            Err(err)?;
+        }
 
         // Du+w: files in a read-only folder of the copy could not be removed again
         let mut command = Command::new("rsync")
@@ -262,9 +272,28 @@ pub async fn remove_replaced(old: &Path, replaced: Option<PathBuf>, to: &Path) {
     }
     if let Some(replaced) = replaced {
         if let Err(err) = remove_if_in(to, &replaced, &[]).await {
-            log::error!("Keeping {replaced:?}: {err}");
+            let kept = show_kept(&replaced, to).await;
+            log::warn!("Keeping what was at {to:?} as {kept:?}: {err}");
         }
     }
+}
+
+/// Gives a folder that stays a name beside `to` that is not hidden. Returns where it is.
+async fn show_kept(replaced: &Path, to: &Path) -> PathBuf {
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    for number in 1..10 {
+        let number = if number == 1 {
+            String::new()
+        } else {
+            format!(" {number}")
+        };
+        let kept = to.with_file_name(format!("{name}{number}{KEPT_SUFFIX}"));
+        // A folder that is not empty is never replaced by a rename
+        if fs::rename(replaced, &kept).await.is_ok() {
+            return kept;
+        }
+    }
+    replaced.to_owned()
 }
 
 async fn remove_old(old: &Path, to: &Path) -> IoResult<()> {
@@ -346,9 +375,10 @@ async fn remove_folder(folder: &Path) {
     }
 }
 
-/// Whether a folder with this name belongs to a move, and is not a game.
+/// Whether a folder with this name belongs to a move or was kept by one, and is not a game.
 pub fn is_move_folder(name: &OsStr) -> bool {
-    name.as_encoded_bytes().starts_with(MOVE_PREFIX.as_bytes())
+    let name = name.as_encoded_bytes();
+    name.starts_with(MOVE_PREFIX.as_bytes()) || name.ends_with(KEPT_SUFFIX.as_bytes())
 }
 
 /// Makes the finished copy the game. Games are found by their folders, so the switch is that the
@@ -511,7 +541,35 @@ rsync error: error in file IO (code 11) at receiver.c(644) [receiver=3.5.0]"#;
         let error = check_space(full).unwrap_err();
         let error = error.downcast_ref::<PluginError>();
         assert!(matches!(error, Some(PluginError::NotEnoughSpace)));
+        let no_folder = Error::from_raw_os_error(libc::ENOSPC).to_string();
+        assert!(check_space(&no_folder).is_err());
         assert!(check_space("rsync: Permission denied (13)").is_ok());
+    }
+
+    #[tokio::test]
+    async fn every_folder_that_is_kept_has_its_own_name() {
+        let (_dir, _from, to) = game();
+        for i in 0..2 {
+            let replaced = beside(&to, &format!("replaced-{i}"));
+            write(&replaced.join("notes.txt"), "not ours", 1);
+            let kept = show_kept(&replaced, &to).await;
+            assert!(kept.join("notes.txt").exists());
+            assert!(is_move_folder(kept.file_name().unwrap()));
+        }
+        let kept = ["Game (before the move)", "Game 2 (before the move)"];
+        assert_eq!(names(to.parent().unwrap()), kept);
+        assert!(!is_move_folder(OsStr::new("Game")));
+    }
+
+    #[tokio::test]
+    async fn a_folder_like_the_new_copy_is_removed() {
+        let (_dir, from, to) = game();
+        write(&to.join("saves/slot1.dat"), "the newest save", 1);
+
+        copy(&from, &to, CancellationToken::new()).await.unwrap();
+        switch_folders(&from, &to).await.unwrap();
+
+        assert_eq!(names(to.parent().unwrap()), ["Game"]);
     }
 
     #[tokio::test]
@@ -530,7 +588,9 @@ rsync error: error in file IO (code 11) at receiver.c(644) [receiver=3.5.0]"#;
             remove_replaced(&old, replaced.clone(), &to).await;
 
             assert!(!old.exists());
-            assert_eq!(replaced.unwrap().join(file).exists(), kept, "{file} {days}");
+            assert!(!replaced.unwrap().exists());
+            let shown = to.with_file_name("Game (before the move)");
+            assert_eq!(shown.join(file).exists(), kept, "{file} {days}");
         }
     }
 
@@ -574,17 +634,15 @@ rsync error: error in file IO (code 11) at receiver.c(644) [receiver=3.5.0]"#;
     #[tokio::test]
     async fn what_a_crash_left_set_aside_comes_back_only_if_it_is_clear() {
         for leftovers in [1, 2] {
-            let (_dir, from, to) = game();
+            let (_dir, _from, to) = game();
             for i in 0..leftovers {
                 let replaced = beside(&to, &format!("replaced-{i}"));
                 write(&replaced.join("notes.txt"), "not ours", 1);
             }
             let other = beside(&to.with_file_name("Other-Game"), "replaced-5");
             write(&other.join("notes.txt"), "another game", 1);
-            let cancellation = CancellationToken::new();
-            cancellation.cancel();
 
-            assert!(copy(&from, &to, cancellation).await.is_err());
+            handle_leftovers(&to).await;
 
             assert_eq!(to.join("notes.txt").exists(), leftovers == 1);
             assert!(other.exists());

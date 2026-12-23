@@ -265,7 +265,8 @@ async fn a_second_move_is_refused() {
     let mut test = setup().await;
 
     test.start().await.unwrap();
-    assert!(test.start().await.is_err());
+    let second = test.start().await.unwrap_err();
+    assert_eq!(second, "inc.kora.Error.DownloadInProgress");
 
     assert!(ended(&mut test.signals).await.is_ok());
     test.assert_moved().await;
@@ -328,4 +329,20 @@ async fn a_folder_of_the_person_that_arrives_during_the_copy_is_left_alone() {
     test.assert_not_moved().await;
     assert_own_folder(&test.to);
     assert_eq!(entries(test.to.parent().unwrap()), 1);
+}
+
+#[tokio::test]
+async fn another_copy_of_the_game_with_an_older_save_is_kept() {
+    let _one = MOVES.lock().await;
+    let mut test = setup().await;
+    // The same game, played on another computer
+    write_own_folder(&test.to);
+    write(&test.to.join("gameinfo.yaml"), "name: Game");
+
+    test.move_and_wait().await.unwrap();
+
+    test.assert_moved().await;
+    let kept = test.to.with_file_name("test-game (before the move)");
+    assert_own_folder(&kept);
+    assert_eq!(entries(test.to.parent().unwrap()), 2);
 }

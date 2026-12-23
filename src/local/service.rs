@@ -1,4 +1,5 @@
 use crate::constants::LIBRARY_PROVIDER_ID;
+use crate::plugin::errors::PluginError;
 use crate::plugin::library_provider::LibraryProviderSignals;
 use crate::types::app::{
     self, EulaEntry, InstalledApp, ItemMetadata, LaunchOption, PlaytronImage, PlaytronProvider,
@@ -7,7 +8,8 @@ use crate::types::app::{
 use crate::types::cloud_sync::CloudPath;
 use crate::types::results::ResultWithError;
 use crate::utils::move_game::{
-    check_destination, copy_folder_with_progress, discard_copy, is_same_folder, switch_folders,
+    check_destination, copy_folder_with_progress, discard_copy, handle_leftovers, is_same_folder,
+    switch_folders,
 };
 use crate::utils::system::get_folder_name;
 use futures::future;
@@ -220,15 +222,20 @@ impl LocalService {
         let to = Path::new(&base_path).join(folder_name);
         let install_folder = to.to_str().ok_or("Invalid destination path")?.to_string();
         log::info!("Moving from {from:?} to {to:?}");
-        check_same_game(&from, &to).await?;
 
         let cancellation = CancellationToken::new();
         {
             let mut lock = MOVE_CANCELLATION_TOKEN.lock();
             if lock.is_some() {
-                return Err("An app move operation is already in progress".into());
+                return Err(PluginError::DownloadInProgress.into());
             }
             *lock = Some(cancellation.clone());
+        }
+
+        handle_leftovers(&to).await;
+        if let Err(err) = check_same_game(&from, &to).await {
+            *MOVE_CANCELLATION_TOKEN.lock() = None;
+            return Err(err);
         }
 
         let emitter = emitter.into_owned();
