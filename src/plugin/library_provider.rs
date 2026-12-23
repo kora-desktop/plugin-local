@@ -1,12 +1,22 @@
 #![allow(clippy::too_many_arguments)]
 use crate::constants::{LIBRARY_PROVIDER_ID, LIBRARY_PROVIDER_NAME};
 use crate::local::service::LocalService;
+use crate::plugin::errors::PluginError;
 use crate::types::app::{DownloadStage, EulaEntry, InstalledApp, LaunchOption, ProviderItem};
 use crate::types::cloud_sync::CloudPath;
 use std::collections::HashMap;
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
-use zbus_macros::interface;
+use zbus_macros::{interface, DBusError};
+
+/// Why a move did not start. A client knows the errors by their names on the bus.
+#[derive(DBusError, Debug)]
+#[zbus(prefix = "inc.kora.Error")]
+pub enum MoveError {
+    #[zbus(error)]
+    Generic(zbus::Error),
+    DownloadInProgress,
+}
 
 pub struct LibraryProvider {
     pub service: LocalService,
@@ -280,14 +290,17 @@ impl LibraryProvider {
         app_id: String,
         dest_path: String,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<()> {
+    ) -> Result<(), MoveError> {
         match self
             .service
             .move_item(app_id.clone(), dest_path.clone(), emitter.clone())
             .await
         {
             Ok(_) => Ok(()),
-            Err(e) => Err(fdo::Error::Failed(e.to_string())),
+            Err(e) if e.downcast_ref() == Some(&PluginError::DownloadInProgress) => {
+                Err(MoveError::DownloadInProgress)
+            }
+            Err(e) => Err(zbus::Error::Failure(e.to_string()).into()),
         }
     }
 

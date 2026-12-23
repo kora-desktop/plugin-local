@@ -49,6 +49,8 @@ pub enum PluginError {
     AppNotOwned,
     #[error("inc.kora.Error.PlayingBlocked")]
     PlayingBlocked,
+    #[error("inc.kora.Error.MoveItemCancelled")]
+    MoveItemCancelled,
     #[error("inc.kora.Error.NotEnoughSpace")]
     NotEnoughSpace,
     #[error("inc.kora.Error.Permission")]

@@ -1,4 +1,5 @@
 use crate::constants::LIBRARY_PROVIDER_ID;
+use crate::plugin::errors::PluginError;
 use crate::plugin::library_provider::LibraryProviderSignals;
 use crate::types::app::{
     self, EulaEntry, InstalledApp, ItemMetadata, LaunchOption, PlaytronImage, PlaytronProvider,
@@ -6,7 +7,11 @@ use crate::types::app::{
 };
 use crate::types::cloud_sync::CloudPath;
 use crate::types::results::ResultWithError;
-use crate::utils::system::{get_folder_name, move_folder_with_progress};
+use crate::utils::move_game::{
+    check_destination, copy_folder_with_progress, discard_copy, handle_leftovers, is_same_folder,
+    switch_folders,
+};
+use crate::utils::system::get_folder_name;
 use futures::future;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -26,6 +31,14 @@ pub const DEFAULT_RELEASE_DATE: u64 = 0;
 
 lazy_static::lazy_static! {
     static ref MOVE_CANCELLATION_TOKEN: Mutex<Option<CancellationToken>> = Mutex::default();
+}
+
+/// Fails if another game, or a folder of the person's own, is at `to`. A game is known by the name of
+/// its folder here, so only its data tells two apart.
+async fn check_same_game(from: &Path, to: &Path) -> ResultWithError<()> {
+    let info = |folder: &Path| std::fs::read(folder.join("gameinfo.yaml")).ok();
+    let is_this_game = info(to).is_some_and(|there| Some(there) == info(from));
+    Ok(check_destination(from, to, is_this_game).await?)
 }
 
 #[derive(Clone)]
@@ -190,7 +203,7 @@ impl LocalService {
         }
     }
     pub async fn cancel_move_item(&self) -> fdo::Result<()> {
-        if let Some(token) = MOVE_CANCELLATION_TOKEN.lock().take() {
+        if let Some(token) = MOVE_CANCELLATION_TOKEN.lock().as_ref() {
             token.cancel();
         }
         Ok(())
@@ -203,71 +216,70 @@ impl LocalService {
         emitter: SignalEmitter<'_>,
     ) -> ResultWithError<String> {
         log::info!("Move {} to {}", app_id, base_path);
-        if MOVE_CANCELLATION_TOKEN.lock().is_some() {
-            return Err("An app move operation is already in progress".into());
-        }
-        let from_path = self.connector.find_app(&app_id)?.ok_or("App not found")?;
-        let folder_name = get_folder_name(from_path.clone())
-            .ok_or("Failed to get folder name from source path")?;
-        let path_buf = Path::new(&base_path).join(folder_name);
-        let dest_path = path_buf.to_str().ok_or("Invalid destination path")?;
-        log::info!("Moving from {:?} to {:?}", from_path, dest_path);
-        let from = from_path
-            .as_os_str()
-            .to_str()
-            .ok_or("Invalid source path")?;
-        let dest_clone = dest_path.to_string();
-        let from_clone = from.to_string();
+        let from = self.connector.find_app(&app_id)?.ok_or("App not found")?;
+        let folder_name =
+            get_folder_name(from.clone()).ok_or("Failed to get folder name from source path")?;
+        let to = Path::new(&base_path).join(folder_name);
+        let install_folder = to.to_str().ok_or("Invalid destination path")?.to_string();
+        log::info!("Moving from {from:?} to {to:?}");
 
-        let cancel_token = CancellationToken::new();
-        *MOVE_CANCELLATION_TOKEN.lock() = Some(cancel_token.clone());
+        let cancellation = CancellationToken::new();
+        {
+            let mut lock = MOVE_CANCELLATION_TOKEN.lock();
+            if lock.is_some() {
+                return Err(PluginError::DownloadInProgress.into());
+            }
+            *lock = Some(cancellation.clone());
+        }
+
+        handle_leftovers(&to).await;
+        if let Err(err) = check_same_game(&from, &to).await {
+            *MOVE_CANCELLATION_TOKEN.lock() = None;
+            return Err(err);
+        }
 
         let emitter = emitter.into_owned();
+        let moved_to = install_folder.clone();
         tokio::spawn(async move {
-            let mut progress =
-                move_folder_with_progress(&from_clone, &dest_clone, cancel_token).await;
-            while let Some(progress_result) = progress.next().await {
-                match progress_result {
-                    Ok(progress_result) => match progress_result {
-                        Ok(progress) => {
-                            LibraryProviderSignals::move_item_progressed(
-                                &emitter.clone(),
-                                app_id.clone(),
-                                progress.into(),
-                            )
-                            .await?;
-                        }
-                        Err(e) => {
-                            LibraryProviderSignals::move_item_failed(
-                                &emitter.clone(),
-                                app_id.clone(),
-                                e.to_string(),
-                            )
-                            .await?;
-                            return Err(e);
-                        }
-                    },
-                    Err(e) => {
-                        LibraryProviderSignals::move_item_failed(
-                            &emitter.clone(),
-                            app_id.clone(),
-                            e.to_string(),
-                        )
-                        .await?;
-                        return Err(e);
-                    }
+            let moved = Self::move_game(&app_id, &from, &to, cancellation, &emitter).await;
+            *MOVE_CANCELLATION_TOKEN.lock() = None;
+            let sent = match moved {
+                Ok(()) => emitter.move_item_completed(app_id, moved_to).await,
+                Err(err) => {
+                    log::error!("Could not move {app_id} to {to:?}: {err}");
+                    emitter.move_item_failed(app_id, err.to_string()).await
                 }
+            };
+            if let Err(err) = sent {
+                log::error!("Could not report the end of a move: {err}");
             }
-
-            LibraryProviderSignals::move_item_completed(
-                &emitter.clone(),
-                app_id.clone(),
-                dest_clone,
-            )
-            .await?;
-            Ok(())
         });
-        Ok(dest_path.to_string())
+        Ok(install_folder)
+    }
+
+    async fn move_game(
+        app_id: &str,
+        from: &Path,
+        to: &Path,
+        cancellation: CancellationToken,
+        emitter: &SignalEmitter<'_>,
+    ) -> ResultWithError<()> {
+        if is_same_folder(from, to).await {
+            return Ok(());
+        }
+        let mut progress = copy_folder_with_progress(from, to, cancellation);
+        while let Some(progress) = progress.next().await {
+            let _ = emitter
+                .move_item_progressed(app_id.to_owned(), progress?.into())
+                .await;
+        }
+        // One can have been added there meanwhile
+        if let Err(err) = check_same_game(from, to).await {
+            discard_copy(to).await;
+            return Err(err);
+        }
+        switch_folders(from, to).await?;
+        Ok(())
     }
 
     pub async fn uninstall(&self, app_id: &str) -> fdo::Result<()> {
@@ -296,3 +308,7 @@ impl LocalService {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "move_item_tests.rs"]
+mod move_item_tests;
