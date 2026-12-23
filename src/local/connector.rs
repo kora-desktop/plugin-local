@@ -5,6 +5,7 @@ use crate::constants::LIBRARY_SUBDIR;
 use crate::types::app::InstalledApp;
 use crate::types::results::ResultWithError;
 use crate::utils::disks::get_mount_points;
+use crate::utils::move_game::is_move_folder;
 use dirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -42,6 +43,9 @@ impl LocalConnector {
         for library_path in self.get_library_paths()? {
             for entry in fs::read_dir(library_path)? {
                 let path = entry?.path();
+                if path.file_name().is_some_and(is_move_folder) {
+                    continue;
+                }
                 if path.is_dir() || path.is_symlink() {
                     app_list.push(
                         path.file_name()
@@ -82,6 +86,7 @@ impl LocalConnector {
                 if dir_entry
                     .metadata()
                     .is_ok_and(|metadata| metadata.is_file())
+                    || is_move_folder(&dir_entry.file_name())
                 {
                     continue;
                 }
