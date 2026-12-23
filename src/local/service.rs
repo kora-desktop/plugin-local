@@ -7,7 +7,7 @@ use crate::types::app::{
 use crate::types::cloud_sync::CloudPath;
 use crate::types::results::ResultWithError;
 use crate::utils::move_game::{
-    copy_folder_with_progress, discard_copy, is_same_folder, switch_folders,
+    check_destination, copy_folder_with_progress, discard_copy, is_same_folder, switch_folders,
 };
 use crate::utils::system::get_folder_name;
 use futures::future;
@@ -31,16 +31,12 @@ lazy_static::lazy_static! {
     static ref MOVE_CANCELLATION_TOKEN: Mutex<Option<CancellationToken>> = Mutex::default();
 }
 
-/// Fails if another game is in `to`. A game is known by the name of its folder here, so only its
-/// data tells two apart.
-fn check_same_game(from: &Path, to: &Path) -> ResultWithError<()> {
+/// Fails if another game, or a folder of the person's own, is at `to`. A game is known by the name of
+/// its folder here, so only its data tells two apart.
+async fn check_same_game(from: &Path, to: &Path) -> ResultWithError<()> {
     let info = |folder: &Path| std::fs::read(folder.join("gameinfo.yaml")).ok();
-    match info(to) {
-        Some(other) if Some(&other) != info(from).as_ref() => {
-            Err(format!("Another game is installed in {to:?}").into())
-        }
-        _ => Ok(()),
-    }
+    let is_this_game = info(to).is_some_and(|there| Some(there) == info(from));
+    Ok(check_destination(from, to, is_this_game).await?)
 }
 
 #[derive(Clone)]
@@ -224,7 +220,7 @@ impl LocalService {
         let to = Path::new(&base_path).join(folder_name);
         let install_folder = to.to_str().ok_or("Invalid destination path")?.to_string();
         log::info!("Moving from {from:?} to {to:?}");
-        check_same_game(&from, &to)?;
+        check_same_game(&from, &to).await?;
 
         let cancellation = CancellationToken::new();
         {
@@ -271,7 +267,7 @@ impl LocalService {
                 .await;
         }
         // One can have been added there meanwhile
-        if let Err(err) = check_same_game(from, to) {
+        if let Err(err) = check_same_game(from, to).await {
             discard_copy(to).await;
             return Err(err);
         }

@@ -26,6 +26,23 @@ fn assert_game_in(folder: &Path) {
     assert_eq!(read("saves/slot1.dat"), "the newest save");
 }
 
+/// A folder with the names of the game's files, but older and with other contents.
+fn write_own_folder(folder: &Path) {
+    for file in ["game.bin", "saves/slot1.dat"] {
+        write(&folder.join(file), "my own");
+        let file = std::fs::File::options().write(true).open(folder.join(file));
+        let written = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        file.unwrap().set_modified(written).unwrap();
+    }
+}
+
+fn assert_own_folder(folder: &Path) {
+    for file in ["game.bin", "saves/slot1.dat"] {
+        let content = std::fs::read_to_string(folder.join(file)).unwrap();
+        assert_eq!(content, "my own");
+    }
+}
+
 fn entries(folder: &Path) -> usize {
     std::fs::read_dir(folder).map_or(0, |entries| entries.count())
 }
@@ -153,6 +170,7 @@ async fn a_failed_copy_keeps_the_old_game() {
     let _one = MOVES.lock().await;
     let mut test = setup().await;
     write(&test.to.join("notes.txt"), "not ours");
+    write(&test.to.join("gameinfo.yaml"), "name: Game");
     set_mode(&test.from.join("game.bin"), 0);
 
     let moved = test.move_and_wait().await;
@@ -161,7 +179,7 @@ async fn a_failed_copy_keeps_the_old_game() {
     assert!(moved.is_err());
     test.assert_not_moved().await;
     assert!(test.to.join("notes.txt").exists());
-    assert_eq!(entries(&test.to), 1);
+    assert_eq!(entries(&test.to), 2);
     assert_eq!(entries(test.to.parent().unwrap()), 1);
 }
 
@@ -197,10 +215,11 @@ async fn an_old_folder_that_cannot_be_renamed_stays_the_game() {
 }
 
 #[tokio::test]
-async fn a_file_that_is_only_at_the_destination_is_kept() {
+async fn a_file_that_only_another_copy_of_the_game_has_is_kept() {
     let _one = MOVES.lock().await;
     let mut test = setup().await;
     write(&test.to.join("notes.txt"), "not ours");
+    write(&test.to.join("gameinfo.yaml"), "name: Game");
 
     test.move_and_wait().await.unwrap();
 
@@ -269,15 +288,44 @@ async fn another_game_at_the_destination_is_left_alone() {
 async fn another_game_that_arrives_during_the_copy_is_left_alone() {
     let _one = MOVES.lock().await;
     let mut test = setup().await;
-    write(&test.to.join("other.bin"), "another game");
 
     // The copy runs once this test waits for its end
     test.start().await.unwrap();
+    write(&test.to.join("other.bin"), "another game");
     write(&test.to.join("gameinfo.yaml"), "name: Another game");
     let moved = ended(&mut test.signals).await;
 
     assert!(moved.is_err(), "{moved:?}");
     test.assert_not_moved().await;
     assert!(test.to.join("other.bin").exists());
+    assert_eq!(entries(test.to.parent().unwrap()), 1);
+}
+
+#[tokio::test]
+async fn a_folder_of_the_person_is_left_alone() {
+    let _one = MOVES.lock().await;
+    let test = setup().await;
+    write_own_folder(&test.to);
+
+    assert!(test.start().await.is_err());
+
+    test.assert_not_moved().await;
+    assert_own_folder(&test.to);
+    assert_eq!(entries(test.to.parent().unwrap()), 1);
+}
+
+#[tokio::test]
+async fn a_folder_of_the_person_that_arrives_during_the_copy_is_left_alone() {
+    let _one = MOVES.lock().await;
+    let mut test = setup().await;
+
+    // The copy runs once this test waits for its end
+    test.start().await.unwrap();
+    write_own_folder(&test.to);
+    let moved = ended(&mut test.signals).await;
+
+    assert!(moved.is_err(), "{moved:?}");
+    test.assert_not_moved().await;
+    assert_own_folder(&test.to);
     assert_eq!(entries(test.to.parent().unwrap()), 1);
 }

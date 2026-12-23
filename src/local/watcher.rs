@@ -12,6 +12,7 @@ use crate::constants::{CLIENT_PATH, LIBRARY_SUBDIR};
 use crate::local::connector::LocalConnector;
 use crate::plugin::dbus::CONNECTION;
 use crate::plugin::library_provider::LibraryProvider;
+use crate::utils::move_game::is_move_folder;
 
 /// zbus proxy for subscribing to playserve's Manager drive signals.
 #[zbus::proxy(
@@ -307,7 +308,10 @@ fn list_current_apps(connector: &LocalConnector) -> HashSet<String> {
             for entry in entries.flatten() {
                 let is_dir = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
                 let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
-                if (is_dir || is_symlink) && entry.path().join("gameinfo.yaml").exists() {
+                if (is_dir || is_symlink)
+                    && !is_move_folder(&entry.file_name())
+                    && entry.path().join("gameinfo.yaml").exists()
+                {
                     if let Some(name) = entry.file_name().to_str() {
                         apps.insert(name.to_string());
                     }
